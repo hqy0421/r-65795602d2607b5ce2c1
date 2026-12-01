@@ -50,7 +50,10 @@ impl StreamLifecycle {
             DirectionState::FinQueued { final_size: old }
             | DirectionState::FinSent { final_size: old }
             | DirectionState::Finished { final_size: old }
-                if old == final_size => Ok(()),
+                if old == final_size =>
+            {
+                Ok(())
+            }
             DirectionState::Reset { .. } => Err(ProtocolError::InvalidTransition {
                 object: "send stream",
                 detail: "cannot queue FIN after reset".into(),
@@ -90,7 +93,24 @@ impl StreamLifecycle {
         }
     }
 
+    /// Transitions the send direction to the terminal reset state.  The first
+    /// cancellation fixes both the final size and the reason code; repeated
+    /// cancellations with the same final size are idempotent and never rewrite
+    /// the recorded reason (a conflicting final size is still rejected).
     pub fn reset_send(&mut self, code: u64, final_size: u64) -> Result<()> {
+        if let DirectionState::Reset {
+            final_size: existing,
+            ..
+        } = &self.send
+        {
+            if *existing != final_size {
+                return Err(ProtocolError::FinalSizeChanged {
+                    previous: *existing,
+                    received: final_size,
+                });
+            }
+            return Ok(());
+        }
         if let Some(previous) = self.send.final_size() {
             if previous != final_size {
                 return Err(ProtocolError::FinalSizeChanged {
@@ -101,6 +121,19 @@ impl StreamLifecycle {
         }
         self.send = DirectionState::Reset { code, final_size };
         Ok(())
+    }
+
+    /// Local cancellation supersedes any queued or sent FIN intent.  Unlike
+    /// [`StreamLifecycle::reset_send`] (which enforces the immutable final
+    /// size carried by a *received* reset), a local cancel advertises the
+    /// packetized offset frontier: unpacķeted tail bytes are released and are
+    /// not part of the final size.  The first cancellation wins; a later call is
+    /// a no-op so the recorded reason and size never change.
+    pub fn cancel_send(&mut self, code: u64, final_size: u64) {
+        if matches!(self.send, DirectionState::Reset { .. }) {
+            return;
+        }
+        self.send = DirectionState::Reset { code, final_size };
     }
 
     pub fn receive_fin(&mut self, final_size: u64, delivered: bool) -> Result<()> {
@@ -132,7 +165,10 @@ impl StreamLifecycle {
                     .receive
                     .final_size()
                     .map(|final_size| delivered_offset < final_size)
-                    .unwrap_or(true) => Ok(()),
+                    .unwrap_or(true) =>
+            {
+                Ok(())
+            }
             _ => Err(ProtocolError::InvalidTransition {
                 object: "receive stream",
                 detail: format!("delivered offset {delivered_offset} passed final size"),
@@ -140,7 +176,23 @@ impl StreamLifecycle {
         }
     }
 
+    /// Records a received reset.  Like [`StreamLifecycle::reset_send`], the
+    /// first reset wins: a duplicate with the same final size leaves the
+    /// original reason code and state untouched.
     pub fn reset_receive(&mut self, code: u64, final_size: u64) -> Result<()> {
+        if let DirectionState::Reset {
+            final_size: existing,
+            ..
+        } = &self.receive
+        {
+            if *existing != final_size {
+                return Err(ProtocolError::FinalSizeChanged {
+                    previous: *existing,
+                    received: final_size,
+                });
+            }
+            return Ok(());
+        }
         if let Some(previous) = self.receive.final_size() {
             if previous != final_size {
                 return Err(ProtocolError::FinalSizeChanged {
@@ -183,4 +235,3 @@ mod tests {
         ));
     }
 }
-

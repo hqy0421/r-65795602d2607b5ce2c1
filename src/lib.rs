@@ -17,6 +17,10 @@ pub mod session;
 pub mod stream;
 
 pub use error::{ProtocolError, Result};
+pub use session::{
+    CancelReceipt, CancelReport, CancellationReceipt, ResetReceipt, StreamCancellation,
+    StreamResetReceipt,
+};
 
 /// Current wire format. Version one remains readable for stored captures.
 pub const WIRE_VERSION: u8 = 2;
@@ -24,4 +28,3 @@ pub const WIRE_VERSION: u8 = 2;
 pub const MAX_DATAGRAM_SIZE: usize = 1200;
 /// Hard guard against a packet expanding into unbounded frame metadata.
 pub const MAX_FRAMES_PER_PACKET: usize = 64;
-

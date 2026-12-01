@@ -5,6 +5,7 @@ use crate::loss::{LossRecovery, SentFrame, SentPacket};
 use crate::ranges::AckState;
 use crate::session::config::SessionConfig;
 use crate::session::event::ConnectionEvent;
+use crate::session::CancelReceipt;
 use crate::stream::{RecvStream, SendStream};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -27,6 +28,9 @@ pub struct ConnectionStats {
     pub unique_stream_bytes_received: u64,
     pub duplicate_stream_bytes_received: u64,
     pub retransmitted_stream_bytes: u64,
+    /// Stream payload bytes from frames arriving after the receive direction
+    /// was reset; discarded because the reset is the single terminal observation.
+    pub cancelled_stream_bytes_discarded: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,6 +56,10 @@ pub struct Connection {
     control_queue: VecDeque<Frame>,
     stream_round_robin: VecDeque<u64>,
     events: VecDeque<ConnectionEvent>,
+    /// First cancellation receipt per send stream.  The map is the idempotency
+    /// record: repeated cancels replay the stored receipt instead of emitting
+    /// another ResetStream or touching credit.
+    cancellations: BTreeMap<u64, CancelReceipt>,
     stats: ConnectionStats,
 }
 
@@ -71,15 +79,13 @@ impl Connection {
                 config.connection_receive_window,
                 config.stream_receive_window,
             ),
-            ack_state: AckState::new(
-                config.maximum_packet_ranges,
-                config.maximum_ack_ranges,
-            ),
+            ack_state: AckState::new(config.maximum_packet_ranges, config.maximum_ack_ranges),
             loss: LossRecovery::new(config.initial_rtt_micros),
             state: ConnectionState::Active,
             control_queue: VecDeque::new(),
             stream_round_robin: VecDeque::new(),
             events: VecDeque::new(),
+            cancellations: BTreeMap::new(),
             stats: ConnectionStats::default(),
             config,
         }
@@ -111,7 +117,7 @@ impl Connection {
 
     pub fn write_stream(&mut self, stream_id: u64, data: &[u8]) -> Result<Range<u64>> {
         self.ensure_active()?;
-        Ok(self.ensure_send_stream(stream_id).write(data)?)
+        self.ensure_send_stream(stream_id).write(data)
     }
 
     pub fn finish_stream(&mut self, stream_id: u64) -> Result<u64> {
@@ -119,15 +125,98 @@ impl Connection {
         self.ensure_send_stream(stream_id).finish()
     }
 
-    pub fn reset_stream(&mut self, stream_id: u64, code: u64) -> Result<()> {
+    /// Cancels a local send stream and returns the traceable settlement
+    /// receipt.
+    ///
+    /// The cancellation is an atomic transition with respect to the transmit
+    /// pipeline: unpacķeted queued bytes are released immediately, offset-used
+    /// bytes keep occupying the connection and stream absolute credit, pending
+    /// retransmit intervals retire and never emit again, and exactly one
+    /// `ResetStream { stream_id, code, final_size }` is enqueued for the peer.
+    ///
+    /// Repeated calls (including with a different code) replay the original
+    /// [`CancelReceipt`] without enqueuing another reset, changing the reason
+    /// or moving credit.  A cancellation triggered by a peer `StopSending` is
+    /// recorded through the same path, so an explicit cancel afterwards is a
+    /// replay.
+    pub fn cancel_stream(&mut self, stream_id: u64, code: u64) -> Result<CancelReceipt> {
         self.ensure_active()?;
-        let final_size = self.ensure_send_stream(stream_id).reset(code)?;
+        self.cancel_stream_inner(stream_id, code)
+    }
+
+    /// Compatibility entry point for the local reset path.  It performs the
+    /// same traceable, idempotent cancellation as [`Connection::cancel_stream`]
+    /// and returns the settlement receipt (the advertised final size is
+    /// available as [`CancelReceipt::final_size`]).
+    pub fn reset_stream(&mut self, stream_id: u64, code: u64) -> Result<CancelReceipt> {
+        self.cancel_stream(stream_id, code)
+    }
+
+    /// Returns the stored receipt for the first local cancellation of a send
+    /// stream, if any.  The record is immutable and is the same value returned
+    /// by every repeated cancellation.
+    pub fn cancellation_receipt(&self, stream_id: u64) -> Option<&CancelReceipt> {
+        self.cancellations.get(&stream_id)
+    }
+
+    /// All stored cancellation receipts in stream-id order.
+    pub fn cancellation_receipts(&self) -> Vec<CancelReceipt> {
+        self.cancellations.values().cloned().collect()
+    }
+
+    /// Current connection-level absolute send credit committed by fresh bytes.
+    /// Cancellation never refunds this: offset-used bytes keep occupying quota.
+    pub fn connection_send_committed(&self) -> u64 {
+        self.send_flow.connection_committed()
+    }
+
+    /// Current stream-level absolute send credit committed by fresh bytes.
+    pub fn stream_send_committed(&self, stream_id: u64) -> u64 {
+        self.send_flow.stream_committed(stream_id)
+    }
+
+    /// Alias for [`Connection::cancellation_receipt`].
+    pub fn cancel_receipt(&self, stream_id: u64) -> Option<&CancelReceipt> {
+        self.cancellations.get(&stream_id)
+    }
+
+    /// Alias for [`Connection::cancellation_receipt`].
+    pub fn cancellation_report(&self, stream_id: u64) -> Option<&CancelReceipt> {
+        self.cancellations.get(&stream_id)
+    }
+
+    /// Alias for [`Connection::cancellation_receipts`].
+    pub fn cancellation_reports(&self) -> Vec<CancelReceipt> {
+        self.cancellations.values().cloned().collect()
+    }
+
+    fn cancel_stream_inner(&mut self, stream_id: u64, code: u64) -> Result<CancelReceipt> {
+        // Idempotency first: the original receipt is the stable audit record.
+        if let Some(receipt) = self.cancellations.get(&stream_id) {
+            return Ok(receipt.clone());
+        }
+
+        // The stream-layer transition snapshots every bucket and retires the
+        // retransmit generation atomically.
+        let report = self.ensure_send_stream(stream_id).cancel(code)?;
+        let in_flight_bytes = self.loss.stream_in_flight_bytes(stream_id);
+        let receipt = CancelReceipt::new(
+            &report,
+            in_flight_bytes,
+            self.send_flow.connection_committed(),
+            self.send_flow.stream_committed(stream_id),
+        );
+
+        // Exactly one reset frame per cancellation generation.  Its code and
+        // final size come from the atomic receipt; control-frame loss repair
+        // may retransmit this identical frame, but the receiver deduplicates.
         self.control_queue.push_back(Frame::ResetStream {
             stream_id,
-            code,
-            final_size,
+            code: receipt.code,
+            final_size: receipt.final_size,
         });
-        Ok(())
+        self.cancellations.insert(stream_id, receipt.clone());
+        Ok(receipt)
     }
 
     pub fn stop_sending(&mut self, stream_id: u64, code: u64) -> Result<()> {
@@ -211,8 +300,8 @@ impl Connection {
                 if prepared.retransmission {
                     self.stats.retransmitted_stream_bytes += prepared.frame.data.len() as u64;
                 }
-                let range = prepared.frame.offset
-                    ..prepared.frame.offset + prepared.frame.data.len() as u64;
+                let range =
+                    prepared.frame.offset..prepared.frame.offset + prepared.frame.data.len() as u64;
                 sent_frames.push(SentFrame::Stream {
                     stream_id,
                     range: range.clone(),
@@ -251,7 +340,10 @@ impl Connection {
             bytes: encoded.len(),
             ack_eliciting: packet.ack_eliciting(),
             frames: sent_frames,
-            probe: packet.frames.iter().any(|frame| matches!(frame, Frame::Ping)),
+            probe: packet
+                .frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Ping)),
         })?;
         if let ConnectionState::Draining { code, reason } = self.state.clone() {
             if packet
@@ -305,7 +397,9 @@ impl Connection {
         };
         let data = stream.read(maximum)?;
         if !data.is_empty() {
-            let update = self.receive_flow.on_consumed(stream_id, data.len() as u64)?;
+            let update = self
+                .receive_flow
+                .on_consumed(stream_id, data.len() as u64)?;
             if let Some(maximum) = update.connection_maximum {
                 self.control_queue.push_back(Frame::MaxData { maximum });
                 self.events.push_back(ConnectionEvent::CreditRaised {
@@ -370,9 +464,11 @@ impl Connection {
                         {
                             if let Some(stream) = self.send_streams.get_mut(&stream_id) {
                                 stream.on_acked(range.clone(), fin)?;
-                                self.events.push_back(
-                                    ConnectionEvent::StreamDataAcknowledged { stream_id, range },
-                                );
+                                self.events
+                                    .push_back(ConnectionEvent::StreamDataAcknowledged {
+                                        stream_id,
+                                        range,
+                                    });
                             }
                         }
                     }
@@ -408,10 +504,22 @@ impl Connection {
                 code,
                 final_size,
             } => {
+                // A ResetStream (or its loss-repaired retransmission) is the
+                // single terminal observation for the receive direction.  Once
+                // the stream is reset, duplicates must not rewrite the reason,
+                // re-authorize credit, or emit another application event.
+                if self
+                    .recv_streams
+                    .get(&stream_id)
+                    .is_some_and(|stream| stream.reset_code().is_some())
+                {
+                    return Ok(());
+                }
                 let mut staged = self.ensure_recv_stream(stream_id).clone();
                 let remaining = staged.reset(code, final_size)?;
                 if remaining > 0 {
-                    self.receive_flow.authorize(stream_id, final_size, remaining)?;
+                    self.receive_flow
+                        .authorize(stream_id, final_size, remaining)?;
                 }
                 self.recv_streams.insert(stream_id, staged);
                 self.events.push_back(ConnectionEvent::StreamReset {
@@ -422,12 +530,10 @@ impl Connection {
                 Ok(())
             }
             Frame::StopSending { stream_id, code } => {
-                let final_size = self.ensure_send_stream(stream_id).reset(code)?;
-                self.control_queue.push_back(Frame::ResetStream {
-                    stream_id,
-                    code,
-                    final_size,
-                });
+                // The peer asks us to stop sending: perform the same local
+                // traceable cancellation, which enqueues exactly one
+                // ResetStream and is idempotent against a prior local cancel.
+                self.cancel_stream_inner(stream_id, code)?;
                 Ok(())
             }
             Frame::ConnectionClose { code, reason } => {
@@ -443,13 +549,22 @@ impl Connection {
     }
 
     fn handle_stream_frame(&mut self, frame: StreamFrame) -> Result<()> {
-        let end = frame
-            .offset
-            .checked_add(frame.data.len() as u64)
-            .ok_or(ProtocolError::InvalidRange {
+        // After the single terminal ResetStream, any late, duplicate or
+        // retransmitted data for this receive direction belongs to the retired
+        // generation.  Discard it without touching receive credit or failing
+        // the datagram: the application observes only the one reset size/reason.
+        if let Some(stream) = self.recv_streams.get(&frame.stream_id) {
+            if stream.reset_code().is_some() {
+                self.stats.cancelled_stream_bytes_discarded += frame.data.len() as u64;
+                return Ok(());
+            }
+        }
+        let end = frame.offset.checked_add(frame.data.len() as u64).ok_or(
+            ProtocolError::InvalidRange {
                 start: frame.offset,
                 end: 0,
-            })?;
+            },
+        )?;
         // Stage the stream mutation until both byte/overlap validation and the
         // connection+stream credit check succeed. A rejected datagram must not
         // leave a hidden fragment that can be read later.
@@ -488,9 +603,9 @@ impl Connection {
     fn ensure_recv_stream(&mut self, stream_id: u64) -> &mut RecvStream {
         let maximum_ranges = self.config.maximum_stream_ranges;
         let maximum_hole_bytes = self.config.maximum_hole_bytes;
-        self.recv_streams.entry(stream_id).or_insert_with(|| {
-            RecvStream::new(stream_id, maximum_ranges, maximum_hole_bytes)
-        })
+        self.recv_streams
+            .entry(stream_id)
+            .or_insert_with(|| RecvStream::new(stream_id, maximum_ranges, maximum_hole_bytes))
     }
 
     fn restore_lost_frame(&mut self, frame: SentFrame) -> Result<()> {

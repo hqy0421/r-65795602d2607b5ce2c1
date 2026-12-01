@@ -64,7 +64,10 @@ impl RecvStream {
         }
         let end = offset
             .checked_add(data.len() as u64)
-            .ok_or(ProtocolError::InvalidRange { start: offset, end: 0 })?;
+            .ok_or(ProtocolError::InvalidRange {
+                start: offset,
+                end: 0,
+            })?;
         if let Some(final_size) = self.final_size {
             if end > final_size || (fin && end != final_size) {
                 return Err(ProtocolError::FinalSizeChanged {
@@ -164,6 +167,20 @@ impl RecvStream {
     }
 
     pub fn reset(&mut self, code: u64, final_size: u64) -> Result<u64> {
+        // Duplicate/retransmitted reset for an already-terminal receive
+        // direction: the first (code, final_size) is the single observation.
+        // Returning zero means no additional receive credit is authorized and
+        // no state is rewritten.
+        if let Some((existing_code, existing_size)) = self.reset {
+            if existing_size != final_size {
+                return Err(ProtocolError::FinalSizeChanged {
+                    previous: existing_size,
+                    received: final_size,
+                });
+            }
+            let _ = existing_code;
+            return Ok(0);
+        }
         if let Some(previous) = self.final_size {
             if previous != final_size {
                 return Err(ProtocolError::FinalSizeChanged {
@@ -213,7 +230,8 @@ impl RecvStream {
             if overlap_start >= overlap_end {
                 continue;
             }
-            let incoming = &data[(overlap_start - offset) as usize..(overlap_end - offset) as usize];
+            let incoming =
+                &data[(overlap_start - offset) as usize..(overlap_end - offset) as usize];
             let existing = &fragment[(overlap_start - *fragment_offset) as usize
                 ..(overlap_end - *fragment_offset) as usize];
             if incoming != existing {
@@ -291,4 +309,3 @@ mod tests {
         ));
     }
 }
-

@@ -11,7 +11,9 @@ pub enum SentFrame {
         range: Range<u64>,
         fin: bool,
     },
-    Control { key: String },
+    Control {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,11 +75,7 @@ impl LossRecovery {
         Ok(())
     }
 
-    pub fn on_ack(
-        &mut self,
-        ack: &AckFrame,
-        now_micros: u64,
-    ) -> Result<AckOutcome> {
+    pub fn on_ack(&mut self, ack: &AckFrame, now_micros: u64) -> Result<AckOutcome> {
         validate_ack_ranges(&ack.ranges)?;
         let largest_in_frame = ack.ranges.last().map(|range| range.end - 1);
         let mut newly_acked = Vec::new();
@@ -149,16 +147,9 @@ impl LossRecovery {
             .largest_acked
             .and_then(|_| self.sent.values().map(|packet| packet.sent_at_micros).min())
             .map(|sent| sent.saturating_add(self.rtt.loss_delay()));
-        let last_ack_eliciting = self
-            .sent
-            .values()
-            .map(|packet| packet.sent_at_micros)
-            .max();
+        let last_ack_eliciting = self.sent.values().map(|packet| packet.sent_at_micros).max();
         let probe = last_ack_eliciting.map(|sent| {
-            sent.saturating_add(
-                self.rtt
-                    .probe_timeout(self.consecutive_probe_timeouts),
-            )
+            sent.saturating_add(self.rtt.probe_timeout(self.consecutive_probe_timeouts))
         });
         match (earliest_loss, probe) {
             (Some(loss), Some(probe)) => Some(loss.min(probe)),
@@ -171,11 +162,7 @@ impl LossRecovery {
     /// Returns true once per timeout generation. A polling driver cannot emit
     /// multiple probes for one expired deadline.
     pub fn take_probe(&mut self, now_micros: u64) -> bool {
-        let Some(last_ack_eliciting) = self
-            .sent
-            .values()
-            .map(|packet| packet.sent_at_micros)
-            .max()
+        let Some(last_ack_eliciting) = self.sent.values().map(|packet| packet.sent_at_micros).max()
         else {
             return false;
         };
@@ -188,10 +175,7 @@ impl LossRecovery {
         }
         self.consecutive_probe_timeouts = self.consecutive_probe_timeouts.saturating_add(1);
         self.probe_not_before = Some(
-            now_micros.saturating_add(
-                self.rtt
-                    .probe_timeout(self.consecutive_probe_timeouts),
-            ),
+            now_micros.saturating_add(self.rtt.probe_timeout(self.consecutive_probe_timeouts)),
         );
         true
     }
@@ -202,6 +186,26 @@ impl LossRecovery {
 
     pub fn in_flight_bytes(&self) -> usize {
         self.sent.values().map(|packet| packet.bytes).sum()
+    }
+
+    /// Sum of stream-frame payload spans currently held in sent-but-unsettled
+    /// packets for one stream.  This is the wire-tracker view of the
+    /// "in-flight" bucket used by cancellation receipts.  Overlapping frame
+    /// generations are counted per tracked frame, matching what the loss layer
+    /// can still acknowledge or retire.
+    pub fn stream_in_flight_bytes(&self, stream_id: u64) -> u64 {
+        self.sent
+            .values()
+            .flat_map(|packet| packet.frames.iter())
+            .filter_map(|frame| match frame {
+                SentFrame::Stream {
+                    stream_id: frame_id,
+                    range,
+                    ..
+                } if *frame_id == stream_id => Some(range.end.saturating_sub(range.start)),
+                _ => None,
+            })
+            .sum()
     }
 
     pub fn rtt(&self) -> &RttEstimator {
@@ -248,7 +252,9 @@ mod tests {
     fn packet_threshold_marks_only_in_flight_packets() {
         let mut recovery = LossRecovery::new(100_000);
         for number in 0..6 {
-            recovery.on_packet_sent(packet(number, number * 10)).unwrap();
+            recovery
+                .on_packet_sent(packet(number, number * 10))
+                .unwrap();
         }
         let outcome = recovery
             .on_ack(
@@ -272,7 +278,9 @@ mod tests {
     fn late_ack_settles_packet_before_loss_scan() {
         let mut recovery = LossRecovery::new(100_000);
         for number in 0..5 {
-            recovery.on_packet_sent(packet(number, number * 10)).unwrap();
+            recovery
+                .on_packet_sent(packet(number, number * 10))
+                .unwrap();
         }
         let outcome = recovery
             .on_ack(
